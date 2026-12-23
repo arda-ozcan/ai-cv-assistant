@@ -1,14 +1,17 @@
-from fastapi import FastAPI, HTTPException, Request
-from fastapi import FastAPI, HTTPException
+import base64
+import binascii
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, JSONResponse
 from pathlib import Path
-from fastapi.responses import HTMLResponse
-from datetime import datetime
+from datetime import datetime, timedelta
+from html import escape
 from io import StringIO
-from pydantic import BaseModel
-import json
+from urllib.parse import urlencode
 import csv
+import json
+import os
+import secrets
 from .config import settings
 from .schemas import ChatRequest, ChatResponse, ChatMessage
 from .llm_client import call_llm
@@ -19,14 +22,34 @@ app = FastAPI(
     debug=settings.debug,
 )
 
-# CORS - frontend farklı origin'den istek atacaksa gerekli
+# Yalnızca kendi sitemizdeki sayfalar bu servisi tarayıcıdan kullanabilir.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # İstersen burada domainini kısıtlayabilirsin
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["https://onurardaozcan.com", "https://www.onurardaozcan.com"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
+
+# Kayıt sayfasının şifresi koda yazılmaz; Render'da ADMIN_PASSWORD olarak girilir.
+# Şifre girilmemişse kayıt sayfası tamamen kapalıdır.
+def require_admin(request: Request) -> None:
+    password = os.getenv("ADMIN_PASSWORD", "")
+    if len(password) < 12:
+        raise HTTPException(status_code=404, detail="Not Found")
+    # Tarayıcı "kullanıcı:şifre" gönderir; kullanıcı adı önemsizdir. Türkçe harfler de çalışır.
+    given = b""
+    scheme, _, value = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            given = base64.b64decode(value, validate=True).partition(b":")[2]
+        except (binascii.Error, ValueError):
+            pass
+    if not secrets.compare_digest(given, password.encode("utf-8")):
+        raise HTTPException(
+            status_code=401,
+            detail="Giriş gerekli",
+            headers={"WWW-Authenticate": 'Basic realm="Arda CV Assistant", charset="UTF-8"'},
+        )
 
 
 def load_system_prompt() -> str:
@@ -88,7 +111,6 @@ def load_projects_text() -> str:
     return "\n".join(lines)
 
 
-
 def load_faq() -> str:
     faq_path = Path(settings.data_dir) / "faq.md"
     if not faq_path.exists():
@@ -96,23 +118,33 @@ def load_faq() -> str:
     return faq_path.read_text(encoding="utf-8")
 
 
-# 🔥 BURASI YENİ: log yazan küçük yardımcı fonksiyon
-from datetime import datetime
-from pathlib import Path
-import json
-
 LOG_DIR = Path.home() / ".arda_cv_logs"
 LOG_FILE = LOG_DIR / "chat_logs.jsonl"
 
-# Konum log dosyası
-LOCATION_FILE = LOG_DIR / "locations.jsonl"
+# Bu süreden eski sohbet kayıtları otomatik silinir.
+LOG_KEEP_DAYS = 30
+_last_cleanup = None
 
 
-class LocationPayload(BaseModel):
-    latitude: float
-    longitude: float
-    accuracy: float | None = None
-    session_id: str | None = None
+def delete_old_logs() -> None:
+    """Süresi dolan kayıtları siler; günde bir kez çalışır."""
+    global _last_cleanup
+    today = datetime.utcnow().date()
+    if _last_cleanup == today or not LOG_FILE.exists():
+        return
+    oldest = (datetime.utcnow() - timedelta(days=LOG_KEEP_DAYS)).isoformat()
+    kept = []
+    for line in LOG_FILE.read_text(encoding="utf-8").splitlines():
+        try:
+            if str(json.loads(line).get("timestamp", "")) >= oldest:
+                kept.append(line)
+        except (json.JSONDecodeError, AttributeError):
+            continue
+    temp = LOG_FILE.with_suffix(".tmp")
+    temp.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+    temp.replace(LOG_FILE)
+    _last_cleanup = today
+
 
 def get_filtered_entries(
     selected_date: str | None,
@@ -121,9 +153,6 @@ def get_filtered_entries(
 ):
     """
     Log dosyasını okur, tarihe ve isteğe bağlı IP / session filtrelerine göre süzer.
-
-    Ayrıca aynı session_id için LOCATION_FILE içindeki
-    son konum kaydını bulur ve her entry'ye _location_str ekler.
     """
     # Tarih seçilmemişse: bugün
     if selected_date is None:
@@ -133,35 +162,6 @@ def get_filtered_entries(
     ips: set[str] = set()
     sessions: set[str] = set()
 
-    # 1) Önce konum loglarını oku ve session_id -> son konum map'i oluştur
-    location_by_session: dict[str, dict] = {}
-    if LOCATION_FILE.exists():
-        lines_loc = LOCATION_FILE.read_text(encoding="utf-8").splitlines()
-        for line in lines_loc:
-            try:
-                loc = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
-            sess = loc.get("session_id") or "unknown"
-            ts = loc.get("timestamp")
-            if not ts:
-                continue
-
-            try:
-                dt_loc = datetime.fromisoformat(ts)
-            except Exception:
-                continue
-
-            # Aynı session_id için en yeni konumu tut
-            old = location_by_session.get(sess)
-            if old is None:
-                location_by_session[sess] = {"dt": dt_loc, "data": loc}
-            else:
-                if dt_loc > old["dt"]:
-                    location_by_session[sess] = {"dt": dt_loc, "data": loc}
-
-    # 2) Sohbet loglarını oku
     if not LOG_FILE.exists():
         return entries, selected_date, ips, sessions
 
@@ -204,21 +204,6 @@ def get_filtered_entries(
         # Saat/dakika
         entry["_time_str"] = dt.strftime("%H:%M")
 
-        # Konum string'i ekle
-        loc_info = location_by_session.get(sess)
-        if loc_info is not None:
-            loc_data = loc_info["data"]
-            lat = loc_data.get("latitude")
-            lon = loc_data.get("longitude")
-            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
-                # İstersen burayı daha az hassas yapabilirsin (2-3 decimal)
-                entry["_location_str"] = f"📍 {lat:.5f}, {lon:.5f}"
-            else:
-                entry["_location_str"] = "📍"
-        else:
-            # Konum izni yok / alınmamış
-            entry["_location_str"] = "❌"
-
         entries.append(entry)
 
     return entries, selected_date, ips, sessions
@@ -231,11 +216,8 @@ def append_chat_log(
     ip: str | None = None,
 ) -> None:
     """
-    Her sohbet adımını kullanıcının ev dizinindeki
-    C:\\Users\\Arda\\.arda_cv_logs\\chat_logs.jsonl dosyasına yazar.
+    Her sohbet adımını LOG_FILE dosyasına yazar.
     """
-    LOG_DIR.mkdir(exist_ok=True)
-
     entry = {
         "timestamp": datetime.utcnow().isoformat(),
         "session_id": session_id or "unknown",
@@ -245,19 +227,17 @@ def append_chat_log(
     }
 
     try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        delete_old_logs()
         with LOG_FILE.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception as e:
         print("Log yazma hatası:", e)
 
 
-
 @app.get("/health")
 async def health_check():
     return {"status": "ok", "app": settings.app_name}
-
-
-
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -342,36 +322,7 @@ async def chat(request: ChatRequest, http_request: Request):
 
     return ChatResponse(reply=reply)
 
-@app.post("/save-location")
-async def save_location(payload: LocationPayload, request: Request):
-    """
-    Kullanıcı konuma izin verirse, tarayıcıdan gelen GPS verisini kaydeder.
-    """
-    client_ip = request.client.host if request.client else "unknown"
-
-    entry = {
-        "timestamp": datetime.now().isoformat(),
-        "session_id": payload.session_id or "unknown",
-        "ip": client_ip,
-        "latitude": payload.latitude,
-        "longitude": payload.longitude,
-        "accuracy": payload.accuracy,
-    }
-
-    try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with LOCATION_FILE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception as e:
-        print("Konum loglanırken hata:", e)
-
-    return {"status": "ok"}
-
-
-
-from fastapi.responses import HTMLResponse
-
-@app.get("/admin/logs", response_class=HTMLResponse)
+@app.get("/admin/logs", response_class=HTMLResponse, dependencies=[Depends(require_admin)])
 async def admin_logs(
     selected_date: str | None = None,
     filter_ip: str | None = None,
@@ -382,7 +333,7 @@ async def admin_logs(
       - Tarih filtresi
       - IP filtresi
       - Session filtresi
-      - Her satırda saat + konum
+      - Her satırda saat
       - Hem kullanıcı hem asistan balonları
     """
     entries, selected_date, ips, sessions = get_filtered_entries(
@@ -416,10 +367,10 @@ async def admin_logs(
         ".empty{background:#fff;border-radius:12px;padding:14px 16px;border:1px solid #e5e7eb;font-size:14px;color:#6b7280;}",
         "</style></head><body>",
         "<h1>Arda CV Assistant – Sohbet Logları</h1>",
-        f"<div class='subtitle'>Seçili tarih: <strong>{selected_date}</strong></div>",
+        f"<div class='subtitle'>Seçili tarih: <strong>{escape(selected_date)}</strong></div>",
         "<form method='get' class='filter-bar'>",
         "<label for='date'>Tarih:</label>",
-        f"<input type='date' id='date' name='selected_date' value='{selected_date}'>",
+        f"<input type='date' id='date' name='selected_date' value='{escape(selected_date)}'>",
         "<label for='ip'> IP:</label>",
         "<select id='ip' name='filter_ip'>",
         "<option value=''>Hepsi</option>",
@@ -428,7 +379,7 @@ async def admin_logs(
     # IP seçenekleri
     for ip in sorted(ips):
         selected_attr = " selected" if filter_ip == ip else ""
-        html_parts.append(f"<option value='{ip}'{selected_attr}>{ip}</option>")
+        html_parts.append(f"<option value='{escape(ip)}'{selected_attr}>{escape(ip)}</option>")
     html_parts.append("</select>")
 
     # Session seçenekleri
@@ -437,25 +388,26 @@ async def admin_logs(
     html_parts.append("<option value=''>Hepsi</option>")
     for sess in sorted(sessions):
         selected_attr = " selected" if filter_session == sess else ""
-        html_parts.append(f"<option value='{sess}'{selected_attr}>{sess}</option>")
+        html_parts.append(f"<option value='{escape(sess)}'{selected_attr}>{escape(sess)}</option>")
     html_parts.append("</select>")
 
     html_parts.append("<button type='submit'>Filtrele</button>")
     html_parts.append("</form>")
 
     # Export linkleri
-    export_base = f"/admin/logs/export?selected_date={selected_date}"
+    export_params = {"selected_date": selected_date}
     if filter_ip:
-        export_base += f"&filter_ip={filter_ip}"
+        export_params["filter_ip"] = filter_ip
     if filter_session:
-        export_base += f"&filter_session={filter_session}"
+        export_params["filter_session"] = filter_session
+    export_base = escape("/admin/logs/export?" + urlencode(export_params))
 
     html_parts.append("<div class='export-bar'>")
     html_parts.append(
-        f"<a class='export-link' href='{export_base}&format=csv'>CSV indir</a>"
+        f"<a class='export-link' href='{export_base}&amp;format=csv'>CSV indir</a>"
     )
     html_parts.append(
-        f"<a class='export-link' href='{export_base}&format=json'>JSON indir</a>"
+        f"<a class='export-link' href='{export_base}&amp;format=json'>JSON indir</a>"
     )
     html_parts.append("</div>")
 
@@ -481,8 +433,8 @@ async def admin_logs(
         html_parts.append("<div class='session'>")
         html_parts.append(
             f"<div class='session-header'>"
-            f"<div>Session: <strong>{session_id}</strong></div>"
-            f"<div class='session-badge'>IP: {ip}</div>"
+            f"<div>Session: <strong>{escape(session_id)}</strong></div>"
+            f"<div class='session-badge'>IP: {escape(ip)}</div>"
             f"</div>"
         )
 
@@ -490,7 +442,6 @@ async def admin_logs(
         for e in sess_entries:
             ts_raw = e.get("timestamp", "")
             time_str = e.get("_time_str", "")
-            loc_str = e.get("_location_str", "❌")
 
             user_msg = e.get("user_message", "")
             assistant_msg = e.get("assistant_reply", "")
@@ -498,26 +449,16 @@ async def admin_logs(
             # Kullanıcı
             html_parts.append("<div class='msg msg-user'>")
             html_parts.append("<div class='bubble-label'>Kullanıcı</div>")
-            html_parts.append(f"<div class='bubble-text'>{user_msg}</div>")
-            if time_str:
-                html_parts.append(f"<div class='timestamp'>{time_str} · {loc_str}</div>")
-            elif ts_raw:
-                html_parts.append(f"<div class='timestamp'>{ts_raw} · {loc_str}</div>")
-            else:
-                html_parts.append(f"<div class='timestamp'>{loc_str}</div>")
+            html_parts.append(f"<div class='bubble-text'>{escape(user_msg)}</div>")
+            html_parts.append(f"<div class='timestamp'>{escape(time_str or ts_raw)}</div>")
             html_parts.append("</div>")
 
             # Asistan (varsa)
             if assistant_msg:
                 html_parts.append("<div class='msg msg-assistant'>")
                 html_parts.append("<div class='bubble-label'>Asistan</div>")
-                html_parts.append(f"<div class='bubble-text'>{assistant_msg}</div>")
-                if time_str:
-                    html_parts.append(f"<div class='timestamp'>{time_str} · {loc_str}</div>")
-                elif ts_raw:
-                    html_parts.append(f"<div class='timestamp'>{ts_raw} · {loc_str}</div>")
-                else:
-                    html_parts.append(f"<div class='timestamp'>{loc_str}</div>")
+                html_parts.append(f"<div class='bubble-text'>{escape(assistant_msg)}</div>")
+                html_parts.append(f"<div class='timestamp'>{escape(time_str or ts_raw)}</div>")
                 html_parts.append("</div>")
 
         html_parts.append("</div>")  # .session
@@ -526,7 +467,7 @@ async def admin_logs(
     return HTMLResponse("".join(html_parts), status_code=200)
 
 
-@app.get("/admin/logs/export")
+@app.get("/admin/logs/export", dependencies=[Depends(require_admin)])
 async def export_logs(
     format: str = "csv",
     selected_date: str | None = None,
@@ -539,6 +480,11 @@ async def export_logs(
     entries, selected_date, _, _ = get_filtered_entries(
         selected_date, filter_ip, filter_session
     )
+
+    try:
+        selected_date = datetime.fromisoformat(selected_date).date().isoformat()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Geçersiz tarih")
 
     # Geçici alanları (_time_str) dışarı at
     clean_entries = []
@@ -559,15 +505,9 @@ async def export_logs(
     writer = csv.writer(output)
     writer.writerow(["timestamp", "session_id", "ip", "user_message", "assistant_reply"])
     for e in clean_entries:
-        writer.writerow(
-            [
-                e.get("timestamp", ""),
-                e.get("session_id", ""),
-                e.get("ip", ""),
-                e.get("user_message", ""),
-                e.get("assistant_reply", ""),
-            ]
-        )
+        row = [str(e.get(k, "")) for k in ("timestamp", "session_id", "ip", "user_message", "assistant_reply")]
+        # Excel'in formül sanıp çalıştırmaması için başına tırnak konur.
+        writer.writerow(["'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v for v in row])
 
     filename = f"arda-logs-{selected_date}.csv"
     return PlainTextResponse(
